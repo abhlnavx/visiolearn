@@ -1,13 +1,15 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { flushSync } from 'react-dom'
 import { Link, useSearchParams } from 'react-router-dom'
 import { ArrowRight, Check, Copy, Mic, MicOff, Plus, Radio, Square, Play, Send, BookOpen, Users, Trash2 } from 'lucide-react'
-import { generateSpec, getRoom, readStore, sendRoom, watchRoom, writeStore } from './engine'
+import { fetchRoom, generateSpec, getRoom, getStatus, offlineSpec, readStore, sendRoom, watchRoom, writeStore } from './engine'
 import { useSpeechRecognition } from './hooks/useSpeechRecognition'
 import { Revision, Visual } from './Visual'
+import { LivePresentation } from './LivePresentation'
 
 function useProvider() {
   const [configured, setConfigured] = useState(false)
-  useEffect(() => { fetch('/api/status').then(r => r.json()).then(s => setConfigured(Boolean(s.configured))).catch(() => {}) }, [])
+  useEffect(() => { getStatus().then(s => setConfigured(Boolean(s.configured))) }, [])
   return configured
 }
 function Status({ ai, offline, setOffline }) {
@@ -16,10 +18,7 @@ function Status({ ai, offline, setOffline }) {
   </div>
 }
 function makeCode() {
-  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
-  let code
-  do { code = Array.from({length:6}, () => chars[Math.floor(Math.random()*chars.length)]).join('') } while (getRoom(code))
-  return code
+  return crypto.randomUUID().replaceAll('-','').slice(0,12).toUpperCase()
 }
 function newRoom(title, type) { return { code: makeCode(), title, type, status: 'ready', transcript: [], resources: [], shared: null, updatedAt: Date.now() } }
 function roomCount(code) {
@@ -35,8 +34,9 @@ function WorkspaceHeading({ kicker, title, description, children }) {
   return <div className="workspace-heading"><div><div className="eyebrow"><span className="dash"/>{kicker}</div><h1>{title}</h1><p>{description}</p></div>{children}</div>
 }
 function Canvas({ spec, children }) {
-  return <section className="work-panel"><div className="canvas-head"><span>VISUAL CANVAS</span>{spec && <span>{spec.source === 'ai'?'AI GENERATED':'OFFLINE MODEL'}</span>}</div>
-    <Visual key={spec?.title} spec={spec}/>{spec && <p className="canvas-summary">{spec.summary}</p>}{children}</section>
+  return <section className="work-panel"><div className="canvas-head"><span>VISUAL CANVAS</span>{spec && <span>{spec.source === 'ai'?'AI GENERATED':spec.source==='draft'?'OFFLINE DRAFT':'OFFLINE MODEL'}</span>}</div>
+    <Visual key={spec?.title} spec={spec}/>{spec && <p className="canvas-summary">{spec.summary}</p>}
+    {spec?.uncertainty && <p className="notice">Uncertainty · {spec.uncertainty}</p>}{children}</section>
 }
 export function Studio({ speaker = false }) {
   const [rooms, setRooms] = useState(() => readStore(speaker?'speaker-rooms':'teacher-rooms', []))
@@ -53,6 +53,13 @@ export function Studio({ speaker = false }) {
   const [revision, setRevision] = useState(false)
   const [editing, setEditing] = useState(false)
   const [editName, setEditName] = useState('')
+  const [presenting,setPresenting]=useState(false)
+  const [paused,setPaused]=useState(false)
+  const [progress,setProgress]=useState(0)
+  const [sharedBackend,setSharedBackend]=useState(false)
+  const presentingRef=useRef(false)
+  const pausedRef=useRef(false)
+  const generateRef=useRef(null)
   const requestId = useRef(0)
   const ai = useProvider()
   const updateRoom = next => { roomRef.current=next; setRoom(next); sendRoom(next) }
@@ -70,31 +77,70 @@ export function Studio({ speaker = false }) {
     const next=getRoom(code)
     if (next) { roomRef.current=next; setRoom(next); setPreview(next.resources?.[0] || next.shared); setRevision(false); setError(''); setEditing(false) }
   }
-  const generate = async input => {
+  const generate = async (input,options={}) => {
     const clean=input.trim()
     if (!clean || !roomRef.current) return
     const id=++requestId.current
     const current=roomRef.current
     if (current.status === 'ended') return
-    if (current.status === 'live') updateRoom({...current, transcript:[...current.transcript,clean]})
-    setBusy(true); setError('')
+    const context=options.spoken || options.interim ? [...(current.transcript || []).slice(-2),clean].join(' ').slice(-8000) : clean
+    if (current.status === 'live' && !options.interim) updateRoom({...current, liveCaption:'', transcript:[...current.transcript,clean].slice(-300)})
+    if (!preview && ai && !offline) setPreview({...offlineSpec(clean),source:'draft'})
+    setBusy(true); setError('');setProgress(0)
     try {
-      const spec=await generateSpec(clean,'Intermediate',!offline)
+      const spec=await generateSpec(context,'Intermediate',!offline,n=>{if (id===requestId.current) setProgress(n)})
       if (id===requestId.current) {
         setPreview(spec)
         const latest=roomRef.current
         const resources=[spec,...(latest.resources || []).filter(r => r.title!==spec.title)].slice(0,30)
-        updateRoom({...latest,resources})
+        updateRoom({...latest,resources,...(presentingRef.current && !pausedRef.current?{shared:spec}:{})})
       }
     } catch (err) { if (id===requestId.current) setError(err.message) }
     finally { if (id===requestId.current) setBusy(false) }
   }
-  const speech = useSpeechRecognition(generate)
+  const speech = useSpeechRecognition(line=>generate(line,{spoken:true}))
+  useEffect(()=>{generateRef.current=generate})
+  useEffect(()=>{
+    const timer=setTimeout(()=>{
+      const current=roomRef.current
+      if (!current || current.status!=='live' || current.liveCaption===speech.interim) return
+      const next={...current,liveCaption:speech.interim}
+      roomRef.current=next;setRoom(next);sendRoom(next)
+    },450)
+    return ()=>clearTimeout(timer)
+  },[speech.interim])
+  useEffect(()=>{
+    if (!speech.listening || speech.interim.trim().split(/\s+/).length<6) return
+    const timer=setTimeout(()=>{void generateRef.current?.(speech.interim,{interim:true})},1400)
+    return ()=>clearTimeout(timer)
+  },[speech.interim,speech.listening])
+  useEffect(()=>{
+    getStatus().then(s=>setSharedBackend(Boolean(s.shared)))
+    const syncError=e=>setError(e.detail)
+    window.addEventListener('visiolearn:sync-error',syncError)
+    return ()=>window.removeEventListener('visiolearn:sync-error',syncError)
+  },[])
+  const closePresentation=useCallback(()=>{presentingRef.current=false;setPresenting(false)},[])
+  const changePaused=next=>{
+    const value=typeof next==='function'?next(pausedRef.current):next
+    pausedRef.current=value;setPaused(value)
+    if (!value && roomRef.current && preview && preview.source!=='draft') updateRoom({...roomRef.current,shared:preview})
+  }
+  const openPresentation=()=>{
+    if (!roomRef.current) return
+    if (roomRef.current.status==='ready') updateRoom({...roomRef.current,status:'live',...(preview && preview.source!=='draft'?{shared:preview}:{})})
+    else if (preview && preview.source!=='draft') updateRoom({...roomRef.current,shared:preview})
+    presentingRef.current=true;pausedRef.current=false
+    flushSync(()=>{setPaused(false);setPresenting(true)})
+    const board=document.querySelector('.live-board')
+    if (board?.requestFullscreen) void board.requestFullscreen().catch(()=>{})
+  }
   const start = () => {
     if (!roomRef.current) return
     updateRoom({...roomRef.current,status:'live'})
   }
   const end = () => {
+    closePresentation()
     speech.stop(); requestId.current++; setBusy(false)
     if (roomRef.current) updateRoom({...roomRef.current,status:'ended'})
   }
@@ -133,7 +179,7 @@ export function Studio({ speaker = false }) {
       <div className="session-bar"><div><span className={'session-badge '+room.status}><i/>{room.status}</span><h2>{room.title}</h2></div>
         <div className="session-meta"><span><Users size={16}/> {count} connected</span><strong>Code {room.code}</strong>
           <button className="icon-button" onClick={copy} aria-label="Copy session link">{copied?<Check size={17}/>:<Copy size={17}/>}</button></div></div>
-      <p className="small-note">Session link <Link to={'/classroom?code='+room.code} target="_blank" rel="noreferrer">{location.origin}/classroom?code={room.code}</Link> · Same browser and device only.</p>
+      <p className="small-note">Session link <Link to={'/classroom?code='+room.code} target="_blank" rel="noreferrer">{location.origin}/classroom?code={room.code}</Link> · {sharedBackend?'Shared storage enabled.':'Same browser and device only.'}</p>
       {room.status!=='live' && <div className="manage-actions">
         {editing ? <form className="inline-form" onSubmit={e => {e.preventDefault(); if(editName.trim()){updateRoom({...roomRef.current,title:editName.trim()});setEditing(false)}}}>
           <input aria-label="Session name" value={editName} maxLength={80} required onChange={e => setEditName(e.target.value)}/>
@@ -142,6 +188,7 @@ export function Studio({ speaker = false }) {
             <button className="text-button" onClick={() => {requestId.current++;setBusy(false);saveList(rooms.filter(c => c!==room.code));roomRef.current=null;setRoom(null);setPreview(null)}}>Remove from list</button></>}
       </div>}
       <div className="studio-actions">
+        {!speaker && room.status!=='ended' && <button className="button primary" onClick={openPresentation}>Start live presentation <Play size={16}/></button>}
         {room.status==='ready' && <button className="button primary" onClick={start}><Play size={16}/> Start live session</button>}
         {room.status==='live' && <><button className="button primary" onClick={speech.listening || speech.starting?speech.stop:speech.start} disabled={!speech.supported}>{speech.listening || speech.starting?<MicOff size={16}/>:<Mic size={16}/>} {speech.starting?'Cancel microphone start':speech.listening?'Stop microphone':'Start microphone'}</button>
           <button className="button outline" onClick={end}><Square size={15}/> End session</button></>}
@@ -151,7 +198,7 @@ export function Studio({ speaker = false }) {
       {error && <p className="notice">{error}</p>}
       <div className="studio-grid">
         <div><Canvas spec={preview}>
-          <div className="panel-actions"><button className="button primary" disabled={!preview || room.status!=='live' || busy} onClick={() => updateRoom({...roomRef.current,shared:preview})}><Send size={16}/> Share visual</button>
+          <div className="panel-actions"><button className="button primary" disabled={!preview || preview.source==='draft' || room.status!=='live' || busy} onClick={() => updateRoom({...roomRef.current,shared:preview})}><Send size={16}/> Share visual</button>
             {room.shared && room.status==='live' && <button className="button outline" onClick={() => updateRoom({...roomRef.current,shared:null})}>Hide from students</button>}
             {room.shared && <span className="small-note">A visual is shared with students</span>}</div>
         </Canvas>
@@ -170,6 +217,10 @@ export function Studio({ speaker = false }) {
             {speech.interim && <p className="muted">{speech.interim}</p>}</div>
         </section>
       </div>
+      {presenting && <LivePresentation spec={preview} resources={room.resources} transcript={room.transcript} speech={speech}
+        busy={busy} progress={progress} error={error} paused={paused} setPaused={changePaused}
+        onSelect={spec=>{setPreview(spec);if (!pausedRef.current) updateRoom({...roomRef.current,shared:spec})}}
+        onGenerate={generate} onClose={closePresentation}/>}
     </> : <div className="empty-workspace"><BookOpen size={35}/><h2>{speaker?'Create your first talk':'Create a classroom'}</h2><p>Enter a name above to open the teaching desk and generate a session code.</p>
       {rooms.length>0 && <button className="button outline" onClick={() => selectRoom(rooms[0])}>Open most recent session <ArrowRight size={16}/></button>}</div>}
   </>
@@ -188,10 +239,17 @@ export function Classroom() {
   const [code, setCode] = useState(initial)
   const [room, setRoom] = useState(() => initial ? getRoom(initial) : null)
   const [error, setError] = useState('')
+  const [sharedBackend,setSharedBackend]=useState(false)
   const history = readStore('student-history',[])
   const [selected, setSelected] = useState(null)
   const [tab, setTab] = useState('Live lesson')
   const lastSaved = useRef('')
+  useEffect(()=>{
+    let active=true
+    getStatus().then(s=>{if(active)setSharedBackend(Boolean(s.shared))})
+    if (initial) fetchRoom(initial).then(found=>{if(active && found)setRoom(found)}).catch(err=>{if(active)setError(err.message)})
+    return ()=>{active=false}
+  },[initial])
   useEffect(() => {
     if (!room?.code) return
     const roomCode=room.code
@@ -212,18 +270,20 @@ export function Classroom() {
     lastSaved.current=id
     rememberLesson('student-history',room.shared)
   }, [room?.shared])
-  const join = e => {
+  const join = async e => {
     e.preventDefault()
-    const found=getRoom(code.trim().toUpperCase())
-    if (!found) {setError('No classroom found in this browser. Check the code and browser.');return}
-    setRoom(found); setError(''); setTab('Live lesson'); setSelected(null);lastSaved.current=''
+    try {
+      const found=await fetchRoom(code.trim().toUpperCase())
+      if (!found) {setError('Classroom not found. Check the session code.');return}
+      setRoom(found); setError(''); setTab('Live lesson'); setSelected(null);lastSaved.current=''
+    } catch(err) {setError(err.message)}
   }
   return <>
     <WorkspaceHeading kicker="ENTERPRISE / STUDENT" title="Student classroom" description="Follow a teacher’s shared visuals and revisit your lessons."/>
     <div className="tabs workspace-tabs">{['Live lesson','Lesson library'].map(t => <button key={t} className={tab===t?'selected':''} onClick={() => setTab(t)}>{t}</button>)}</div>
     {tab==='Live lesson' && <>
-      {!room ? <section className="join-panel"><Radio size={32}/><h2>Join a classroom</h2><p>Enter the code from your teacher. The demo connects tabs in the same browser on this device.</p>
-        <form className="inline-form" onSubmit={join}><label className="sr-only" htmlFor="join-code">Classroom code</label><input id="join-code" placeholder="Classroom code" value={code} onChange={e => setCode(e.target.value.toUpperCase())} required maxLength={6}/>
+      {!room ? <section className="join-panel"><Radio size={32}/><h2>Join a classroom</h2><p>Enter the code from your teacher. {sharedBackend?'Shared classrooms are enabled.':'Local mode connects tabs in the same browser on this device.'}</p>
+        <form className="inline-form" onSubmit={join}><label className="sr-only" htmlFor="join-code">Classroom code</label><input id="join-code" placeholder="Classroom code" value={code} onChange={e => setCode(e.target.value.toUpperCase())} required maxLength={12}/>
           <button className="button primary">Join classroom <ArrowRight size={16}/></button></form>{error && <p className="notice">{error}</p>}</section>
         : <>
           <div className="session-bar"><div><span className={'session-badge '+room.status}><i/>{room.status}</span><h2>{room.title}</h2></div>
@@ -232,7 +292,8 @@ export function Classroom() {
             <section className="work-panel revision-panel"><h3>Revision material</h3><Revision key={room.shared?.title} spec={room.shared}/></section></div>
             <section className="work-panel transcript-panel"><div className="canvas-head"><span>LIVE TRANSCRIPT</span><Radio size={15}/></div>
               {room.status==='ended' && <p className="notice">This session has ended. Shared resources remain available.</p>}
-              {room.transcript.length ? room.transcript.map((line,i) => <p key={i}>{line}</p>) : <p className="muted">Waiting for the teacher’s explanation.</p>}</section></div>
+              {room.transcript.length ? room.transcript.map((line,i) => <p key={i}>{line}</p>) : <p className="muted">Waiting for the teacher’s explanation.</p>}
+              {room.liveCaption && <p className="muted" aria-live="polite">{room.liveCaption}</p>}</section></div>
         </>}
     </>}
     {tab==='Lesson library' && <section><h2 className="subheading">Previous lessons</h2>

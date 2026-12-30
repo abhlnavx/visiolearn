@@ -1,80 +1,66 @@
 # VisioLearn
 
-**A visual teaching studio for ideas that deserve a closer look.**
+A visual teaching studio for spoken and typed explanations. The four workspaces support teachers, students, speakers and independent learners.
 
-VisioLearn brings spoken or typed explanations into a visual learning workspace. Explore diagrams, guide a lesson, and revisit the material through notes, flashcards and practice questions.
-
-[Open the live prototype](https://visiolearn-visual-studio.vercel.app/login)
+[Live prototype](https://visiolearn-visual-studio.vercel.app/login)
 
 ![VisioLearn mark](public/visiolearn-mark.svg)
 
-## Explore the studio
+## Run locally
 
-| Workspace | Purpose |
-| --- | --- |
-| Teacher studio | Create a classroom, prepare visuals and share a lesson. |
-| Student classroom | Join a local classroom session and revisit shared material. |
-| Speaker studio | Organize visual explanations for a presentation. |
-| Personal learning | Explore a question and collect revision material. |
-
-The landing page also includes a visual library, interactive learning scenarios, the founding team and a look behind the studio.
-
-## Getting started
-
-Use a Node.js version supported by Vite 8 (Node.js 20.19+ or 22.12+).
+Use Node.js 20.19+ or 22.12+.
 
 ```bash
 npm ci
 npm run dev
 ```
 
-Open the local URL printed by Vite. To check and preview a production build:
+Open the URL printed by Vite. Without configuration, the app uses labelled offline examples and study scaffolds. Typed input works in every browser. Speech recognition depends on browser support and microphone permission.
 
 ```bash
+npm test
 npm run lint
 npm run build
 npm run preview
 ```
 
-## Try a classroom
-
-1. Enter the teacher studio and create a classroom.
-2. Start a live session and open the session link in another tab of the same browser.
-3. Type an explanation or use the microphone if speech recognition is available.
-4. Generate a visual and select **Share visual**.
-5. End the session to update the student view.
-
-The prototype synchronizes tabs on the same browser and device using browser storage and BroadcastChannel. Cross-device classrooms require a shared backend. Demo sign-in is session-based and is not a production authentication system.
-
 ## Lesson generation
 
-Without a configured provider, VisioLearn uses labelled offline examples and study scaffolds. Unfamiliar topics may need a fuller explanation to produce useful offline material.
+Copy `.env.example` to `.env` and set `LESSON_API_KEY` for an OpenAI-compatible provider. The endpoint and model can be changed with `LESSON_API_URL` and `LESSON_MODEL`. Restart the development server after changing the environment.
 
-For optional AI generation, copy `.env.example` to `.env` and set `LESSON_API_KEY`. The example also lists `LESSON_API_URL` and `LESSON_MODEL` for an OpenAI-compatible provider. Restart the development server after changing the environment. When AI mode is used, lesson text is sent to the configured provider.
+The provider receives the explanation and requested level. It selects a structured visual representation and returns a lesson with notes, flashcards and a quiz. The app streams generation progress and renders the completed specification. Offline drafts are labelled and are not presented as AI output. Unfamiliar offline topics produce study scaffolds and cannot guarantee subject-specific explanations.
 
-The provider routes run in Vite development and preview middleware. A production deployment needs a server implementation for those routes. The hosted static prototype can use offline mode.
+## Live presentation
 
-Speech recognition depends on browser support and microphone permission. Typing remains available when speech recognition is unavailable.
+Create a classroom in Teacher studio and choose **Start live presentation**. The blackboard opens in browser fullscreen when available. Start the microphone or type an explanation, pause or resume visual updates, navigate earlier visuals and toggle captions. Arrow keys navigate, C toggles captions and Escape exits.
+
+Speech recognition buffers interim words before requesting a preview. Final speech updates the transcript. Repeated requests are cached in the current browser session. Provider and network response times vary.
+
+## Shared classrooms and storage
+
+Without a database, classroom synchronization uses browser storage and BroadcastChannel across tabs on the same device. For a shared prototype, configure a Supabase PostgreSQL connection using `DATABASE_URL` and apply `db/001_initial.sql` to that database. Teachers and students can then use the same classroom code from different devices.
+
+For Supabase Realtime notifications, also configure `SUPABASE_URL`, `SUPABASE_ANON_KEY` and `SUPABASE_SERVICE_ROLE_KEY` in the server environment. The browser receives update notifications and reloads the latest state. Periodic refresh provides a fallback when Realtime is unavailable. The server stores session state, transcripts, visual specifications and revision resources in PostgreSQL.
+
+The optional `db/002_optional_vectors.sql` migration adds a semantic lesson cache. Set `LESSON_EMBEDDING_MODEL` to a compatible 1536-dimensional embedding model and optionally set `LESSON_EMBEDDING_URL`. Cache matches reuse generated lessons at the same study level.
+
+## Deployment and current limits
+
+The Vite middleware serves the API in development and preview. The `api/` function and `vercel.json` support a Vercel deployment with server environment variables. Apply the database migrations separately before enabling shared storage.
+
+The current sign-in is a browser-session demo. Supabase Auth, institution membership, cloud profile management and account-linked history are not integrated. The shared classroom API is intended for a controlled prototype and should not be used for private student data or an open production deployment. Live cloud generation and synchronization require configured services and have not been verified against a Supabase project here.
 
 ## Project structure
 
 ```text
-src/
-  App.jsx                 App routes and session entry
-  Landing.jsx             Landing page and navigation
-  EditorialSections.jsx   Team, teaching scenarios and development story
-  Portals.jsx             Teacher, student, speaker and learner workspaces
-  Visual.jsx              Visual and revision components
-  engine.js               Lesson generation and local session helpers
-  hooks/                  Browser speech recognition
-  data/                   Curated offline learning material
-public/                   Brand assets and motion studies
-vite.config.js            Vite configuration and lesson provider middleware
+src/                    React workspaces, visual renderers and presentation
+server/lessons.js        Provider, persistence and Realtime adapter
+api/                    Vercel API entry point
+db/                     PostgreSQL migrations
+tests/                  Node API tests with a simulated provider
+public/                 Brand assets and motion studies
+vite.config.js          Local API middleware and Vite setup
 ```
-
-## Technology
-
-React, Vite, React Router, Framer Motion, SVG, Recharts and Lucide icons. The interface includes responsive layouts and reduced-motion support.
 
 ## Founding team
 
@@ -87,7 +73,3 @@ All five members are co-founders.
 | Abhinav | CTO · CPO |
 | Aakriti | CFO · COO |
 | Pushpanjali | CEO · CMO |
-
-## Contributing
-
-Use a focused branch for each change. Run the lint and build commands before opening a pull request, and describe the behavior you tested.

@@ -77,15 +77,38 @@ export function offlineSpec(input, level = 'Intermediate') {
     quiz: [{ question: 'Which topic does this lesson focus on?', choices: [topic, 'A different topic'], answer: 0, explanation: 'The lesson was created from your input.' }],
     level, source: 'offline' }
 }
-export async function generateSpec(input, level, useAI = true) {
-  if (useAI) {
-    const status = await fetch('/api/status').then(r => r.json()).catch(() => ({ configured: false }))
-    if (status.configured) {
-      const response = await fetch('/api/explain', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ input, level }) })
-      const data = await response.json()
-      if (!response.ok) throw new Error(data.error || 'AI generation failed. Try the offline option.')
-      return { ...data, source: 'ai', level }
+let statusPromise
+const lessonCache=new Map()
+export function getStatus() {
+  return statusPromise ||= fetch('/api/status').then(r=>r.json()).catch(()=>({configured:false,shared:false}))
+}
+export async function generateSpec(input, level, useAI = true, onProgress) {
+  const status=useAI?await getStatus():{}
+  const cacheKey=JSON.stringify([Boolean(status.configured),level,input.trim().toLowerCase()])
+  if (lessonCache.has(cacheKey)) return lessonCache.get(cacheKey)
+  if (status.configured) {
+    const response=await fetch('/api/explain-stream',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({input,level})})
+    if (!response.ok) throw new Error('AI generation failed. Try the offline option.')
+    const reader=response.body.getReader(), decoder=new TextDecoder()
+    let buffer='', result
+    while (true) {
+      const {value,done}=await reader.read()
+      if (done) break
+      buffer+=decoder.decode(value,{stream:true})
+      const frames=buffer.split('\n\n'); buffer=frames.pop()
+      for (const frame of frames) {
+        const type=frame.match(/^event: (.+)$/m)?.[1], raw=frame.match(/^data: (.+)$/m)?.[1]
+        if (!raw) continue
+        const data=JSON.parse(raw)
+        if (type==='progress') onProgress?.(data.characters)
+        if (type==='error') throw new Error(data.error)
+        if (type==='result') result={...data,source:'ai',level}
+      }
     }
+    if (!result) throw new Error('The lesson stream ended before a visual was ready.')
+    lessonCache.set(cacheKey,result)
+    if (lessonCache.size>100) lessonCache.delete(lessonCache.keys().next().value)
+    return result
   }
   const spec=offlineSpec(input, level)
   const prompt=level==='Beginner'?'Practice: explain the central idea in your own words.'
@@ -99,6 +122,17 @@ export function writeStore(key, value) {
   localStorage.setItem('visiolearn:' + key, JSON.stringify(value))
 }
 export function getRoom(code) { return readStore('room:' + code.toUpperCase(), null) }
+const writeQueues=new Map()
+export async function fetchRoom(code) {
+  const status=await getStatus()
+  if (!status.shared) return getRoom(code)
+  const response=await fetch('/api/rooms/'+encodeURIComponent(code))
+  if (response.status===404) return null
+  if (!response.ok) throw new Error('The shared classroom could not be loaded.')
+  const room=await response.json()
+  writeStore('room:'+room.code,room)
+  return room
+}
 export function sendRoom(room) {
   writeStore('room:' + room.code, room)
   if ('BroadcastChannel' in window) {
@@ -106,6 +140,14 @@ export function sendRoom(room) {
     channel.postMessage(room)
     channel.close()
   }
+  const pending=(writeQueues.get(room.code) || Promise.resolve()).then(async()=>{
+    const status=await getStatus()
+    if (!status.shared) return
+    const response=await fetch('/api/rooms/'+room.code,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(room),keepalive:true})
+    if (!response.ok) throw new Error('Shared classroom update failed.')
+  }).catch(err=>window.dispatchEvent(new CustomEvent('visiolearn:sync-error',{detail:err.message})))
+  writeQueues.set(room.code,pending)
+  return pending
 }
 export function watchRoom(code, callback) {
   const channel = 'BroadcastChannel' in window ? new BroadcastChannel('visiolearn-rooms') : null
@@ -114,5 +156,19 @@ export function watchRoom(code, callback) {
   window.addEventListener('storage', storage)
   const current=getRoom(code)
   if (current) callback(current)
-  return () => { channel?.close(); window.removeEventListener('storage', storage) }
+  let stopped=false, remoteChannel, client, timer
+  const refresh=()=>fetchRoom(code).then(room=>{if (!stopped && room) callback(room)}).catch(()=>{})
+  void getStatus().then(async status=>{
+    if (!status.shared || stopped) return
+    await refresh()
+    if (stopped) return
+    timer=setInterval(refresh,5000)
+    if (status.realtimeUrl && status.realtimeKey) {
+      const {createClient}=await import('@supabase/supabase-js')
+      if (stopped) return
+      client=createClient(status.realtimeUrl,status.realtimeKey)
+      remoteChannel=client.channel('visiolearn-room-'+code).on('broadcast',{event:'updated'},refresh).subscribe()
+    }
+  }).catch(()=>{})
+  return () => { stopped=true;clearInterval(timer);if (remoteChannel) void client.removeChannel(remoteChannel);channel?.close();window.removeEventListener('storage', storage) }
 }
