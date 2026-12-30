@@ -64,7 +64,7 @@ const founders=[
   {name:'Krishna',roles:['Founder','CPO'],hue:189},
   {name:'Bibhash',roles:['CTO','COO'],hue:207},
   {name:'Abhinav',roles:['CTO','CPO'],hue:236},
-  {name:'Akriti',roles:['CFO','COO'],hue:263},
+  {name:'Aakriti',roles:['CFO','COO'],hue:263},
   {name:'Pushpanjali',roles:['CEO','CMO'],hue:286},
 ]
 

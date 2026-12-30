@@ -85,7 +85,7 @@ All five members are co-founders.
 | Krishna | Founder · CPO |
 | Bibhash | CTO · COO |
 | Abhinav | CTO · CPO |
-| Akriti | CFO · COO |
+| Aakriti | CFO · COO |
 | Pushpanjali | CEO · CMO |
 
 ## Contributing
